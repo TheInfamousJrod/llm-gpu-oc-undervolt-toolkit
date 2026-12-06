@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+soak_logs/
+gddr6x_temp
+*.csv
+ref_*.json
