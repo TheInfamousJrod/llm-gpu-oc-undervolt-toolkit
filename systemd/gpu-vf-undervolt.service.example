@@ -1,0 +1,21 @@
+# Example systemd unit to apply a soak-certified GPU V/F undervolt & memory profile on boot.
+# Install to /etc/systemd/system/llm-gpu-profile.service (after certifying with thermal_soak_30m.py!):
+#
+#   sudo cp systemd/gpu-vf-undervolt.service.example /etc/systemd/system/llm-gpu-profile.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now llm-gpu-profile.service
+
+[Unit]
+Description=Apply soak-certified LLM GPU V/F undervolt and memory profile
+After=nvidia-persistenced.service multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Example 1: Multi-GPU RTX 3090 (SM86) balanced daily profile
+ExecStart=/usr/bin/python3 /opt/llm-gpu-oc-undervolt-toolkit/tools/gpu_profile_sm86.py --main-gpus 0,1,2,3 --worker-gpus 4,5 --gddr6x-bin /usr/local/bin/gddr6x_temp balanced
+# Example 2: Single RTX 5090 (SM120) daily efficiency sweet spot (450 W, +350 MHz @ 3000 MHz cap)
+# ExecStart=/usr/bin/python3 /opt/llm-gpu-oc-undervolt-toolkit/tools/gpu_profile_sm120.py --gpu 0 eff
+
+[Install]
+WantedBy=multi-user.target
