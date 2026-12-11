@@ -2,7 +2,7 @@
 
 Production-tested Linux NVML profiles, read-only GA102 BAR0 GDDR6X junction telemetry, live sparse-MoE ECC-replay jitter gating, and 30-minute simultaneous thermal soak certification for **NVIDIA RTX 3090 (SM86 Ampere)** and **NVIDIA RTX 5090 (SM120 Blackwell)** local LLM workstations.
 
-Every profile in this repository was certified with **zero kernel Xids** (`journalctl -k`), bit-exact numerical integrity (Mean NLL against a 6x unquantized BF16 reference), and real multi-model vLLM workloads (`Qwen4-35B-A3B-NVFP4`, `Qwen4-35B-A3B` unquantized BF16, and `Inkling-2-Mini-Prime v1.1`), earning **76 / 76 APPROVED LocalMaxxing** submissions across `1x RTX 5090`, `2x RTX 3090`, and `4x RTX 3090`.
+Every profile in this repository was certified with **zero kernel Xids** (`journalctl -k`), bit-exact numerical integrity (Mean NLL against a 6x unquantized BF16 reference), and real multi-model workloads (`vLLM`, `qwen4_fast`, `qwengine`, `Basalt`) across `1x RTX 5090` and `1x / 2x / 4x / 6x RTX 3090`, earning **100% `verifiedRun=true` `b=1` LocalMaxxing** speed submissions, KV-Cache sweeps, and Inference Matrices.
 
 ---
 
@@ -46,7 +46,7 @@ Measured on `RadixArk/Qwen4-35B-A3B-NVFP4` (Marlin W4A16 + `DFlash2 k=7` + `1M` 
 | `eco` | `400W / +350 / 2850 / +5500` | `5.41` | `845.4 (+14.5%)` | `372 / 412 W` | **`227.2 (+28.2%)`** | `23,465` | **`34 C`** | Beats stock by `+14.5%` at `-99 W` peak |
 | **`eff` (Daily Winner)** | **`450W / +350 / 3000 / +5500`** | `5.36` | **`867.3` (99.2% max)** | **`395 / 457 W`** | **`219.8 (+24.0%)`** | `24,426` | `36 C` | `99.5%` of `575W` LMX `R4` (`1,327.7` @ `-65 W`, `327.3/100W`) |
 | `bal` | `500W / +350 / 3050 / +5500` | `5.32` | `841.5` | `414 / 475 W` | `203.1` | `24,782` | `35 C` | `98.5%` of max prefill at `-78 W` peak |
-| **`max` (Peak Winner)** | **`575W / +300 / unl / +5500`** | **`5.25`** | **`874.7` (LMX C4: `1,420.1`)** | `476 / 553 W` | `184.0` | **`25,154`** | `40 C` | **`639.4 R1`**, **`615.8 C1`**, `0.9740` NLL, `0` Xids |
+| **`max` (Peak Winner)** | **`575W / +300 / unl / +5500`** | **`5.25`** | **`874.7` (local C4: `1,420.1`)** | `476 / 553 W` | `184.0` | **`25,154`** | `40 C` | **`639.4 R1`**, **`615.8 C1`**, `0.9740` NLL, `0` Xids |
 
 *(Note: In live `SPEED-Bench 1k c4` and LocalMaxxing `R4` comparisons, `eff` delivered `1,327.7` vs `1,334` `R4` at `-65 W` and `973.3` vs `1,002` `SPEED-Bench c4` at `-79 W`.)*
 
@@ -71,6 +71,11 @@ All 6 cards scaled linearly with zero EDC replays (`0.14-0.20%` IQR) through `ME
 - `4x RTX 3090` `Qwen4-35B-A3B-NVFP4` (`1M` BF16 KV, `sprint-main`): `LMX R1` `367.5 -> 398.5 tok/s (+8.4%)`, `LMX C1` `439.8 -> 455.1 (+3.5%)`, `SPEED-Bench 1k c4` `706.4 -> 765.5 (+8.4%)`, step time `7.73 -> 7.35-7.40 ms` (`69 C` core / `84 C` BAR0 junc).
 - `2x RTX 3090` `Qwen4-35B-A3B-NVFP4` (`512K` BF16 KV, `balanced`): `LMX R1` `370.0 -> 394.9 (+6.7%)`, `LMX C1` `411.0 -> 417.6`, `16k c1` `+6.0%` (`62 C` / `86 C` junc).
 - `4x RTX 3090` `Qwen4-35B-A3B` **Unquantized BF16** (`64K` BF16 KV, `sprint-main`): `LMX R1` `288.1 -> 343.5 (+19.2%)`, `LMX C1` `288.3 -> 342.6 (+18.8%)`, `SPEED-Bench 16k c1` `+12.0%` (`67 C` / `82 C` junc). Dense unquantized weights are maximally memory-bandwidth bound, so `+11.8%` GDDR6X bandwidth + unlocked clocks deliver an outsized `+19%` gain.
+- **Dec 11 Extended OC-Certified Campaign (`1x`, `2x`, `4x` `sprint-main` & `6x` `balanced` `1,800 W`, `0` Xids):**
+  - `1x RTX 3090` (`sprint-main`, `<= 71 C` core / `<= 78 C` BAR0 junc): `qwen4_fast v0.4.0` **`465.3 R1 / 433.3 C1`**, `qwengine` NVFP4 **`308.2 R1 / 318.1 C1`** + 1x KV sweep, `vLLM dev840_sm86` Inkling **`265.3 R1 / 247.4 C1`** + APPROVED Matrix.
+  - `4x RTX 3090` (`sprint-main`, `<= 71 C` / `<= 78 C` BAR0): Official FP8 (`1207`) **`360.3 R1 (+10.1%) / 391.3 C1 (+7.9%)`**; Inkling `dev840_sm86` **`490.2 R1 (+10.8%)`** & Prime **`1,341.1`** local C4 (`+26.2%`).
+  - `6x RTX 3090` (`balanced` `1,800 W` cap, **`66-74 C` BAR0 junc**, `0` Xids): Qwen4 Unquantized BF16 (`1207` MTP `k=3`) **`212.1 R1 / 230.3 C1 (+12.1%)`** (`602.6` local C4) and first-ever 6x Inkling (`DP=3 x TP=2`, 3x NVLink4 pairs) **`342.0 R1 / 362.7 C1`** + APPROVED Matrix.
+  - `1x RTX 5090` (`max 575 W +300/+5500`, `29-38 C`, **`0` Xids**, restored to `450 W eff` daily afterward): powered **14 new APPROVED LocalMaxxing runs** (`Basalt v0.7.3` Qwen4 **`871.2 R1 / 797.9 C1`**, `41.9K` cold prefill; `vLLM Marlin` Qwen4 `OceanZ` **`637.2 C1`** + `15/15` Matrix `c8=1,319.7`; `Basalt` Inkling **`636.7 C1`** Official & **`453.9 R1`** Prime; first-ever `1x 5090` Prime `15/15` Matrix `c8=1,022.5`; plus `llama.cpp` `UD-Q4_K_XL` `272.8/291.1` at `357 W / 33 C` and `ExLlamaV3` `4.0bpw` `226.9/230.4` at `306 W / 32 C`).
 
 *(Important note on RTX 3090 low-power floor: setting a 3090 down to `210 W` while keeping `+2200` memory OC starves the SM voltage rail down to ~`1,300 MHz`, cutting `c=4` throughput by `-22%` and worsening `tok/s per 100 W`. Keep RTX 3090 cards at `>= 260-275 W` when pairing with a `+2200` GDDR6X offset.)*
 
