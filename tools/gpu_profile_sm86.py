@@ -10,14 +10,20 @@ Hardware safety limits enforced in code:
   - Thermal guardrails:
       Core <= 80 C (pre-apply refusal at >= 75 C for OC profiles)
       BAR0 GDDR6X Junction <= 98 C (pre-apply refusal at >= 92 C for OC profiles)
-  - Clock & V/F guardrails:
-      Enforces upper clock caps <= 1980 MHz and safe V/F offsets to prevent sparse-MoE
-      upper-curve boost hangs and warm-die Vmin droop under sustained load.
+  - P0-safe GDDR6X & Worker V/F defaults:
+      With CudaNoStablePerfLimit ("0x166c5e": 0) unlocking CUDA P0 (9,751 MHz base vs
+      9,501 MHz legacy P2), OC profiles default to M+1700 (10,601 MHz effective, exact
+      30-min soak certified match for legacy P2 M+2200) and Worker 1,830 MHz V/F clamp.
+      Override with --mem / --main-mem / --worker-mem / --worker-cap when tuning
+      (for example, --mem 2200 on legacy P2 hosts without CudaNoStablePerfLimit).
+  - Fault-tolerant telemetry parsing:
+      Safely handles [GPU requires reset] / [N/A] / [Not Supported] fields from
+      nvidia-smi without raising ValueError, and refuses OC applies if a GPU needs reset.
 
 Usage:
   python3 tools/gpu_profile_sm86.py --main-gpus 0,1,2,3 --worker-gpus 4,5 status
-  sudo python3 tools/gpu_profile_sm86.py --main-gpus 0,1,2,3 --worker-gpus 4,5 balanced
-  sudo python3 tools/gpu_profile_sm86.py --main-gpus 0,1,2,3 sprint-main --dry-run
+  sudo python3 tools/gpu_profile_sm86.py --main-gpus 0,1,2,3 --worker-gpus 4,5 balanced --mem 1700 --worker-cap 1830
+  sudo python3 tools/gpu_profile_sm86.py --main-gpus 0,1,2,3 sprint-main --mem 1700 --dry-run
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # Hard safety limits (override only if you know your PSU & cooling headroom)
 MAIN_SIMUL_MAX_W = 330
@@ -37,6 +43,8 @@ WORKER_MAX_W = 280
 MIN_PL_W = 180
 MAX_GPC_OFFSET = 165
 MAX_MEM_OFFSET = 2200
+DEFAULT_P0_MEM_OFFSET = 1700
+DEFAULT_WORKER_CAP_MHZ = 1830
 MAX_CAP_MHZ = 1980
 MIN_CAP_MHZ = 1500
 
@@ -78,32 +86,32 @@ PROFILES: dict[str, ProfileDef] = {
     ),
     "eco": ProfileDef(
         name="eco",
-        description="Quiet efficiency profile: Main 275W (+120/1920/M+2200), Worker 260W (+150/1920/M+2200).",
-        main=GroupSpec(pl_w=275, gpc_mhz=120, cap_mhz=1920, mem_mhz=2200),
-        worker=GroupSpec(pl_w=260, gpc_mhz=150, cap_mhz=1920, mem_mhz=2200),
+        description="Quiet efficiency profile (P0-safe): Main 275W (+120/1920/M+1700), Worker 260W (+150/1830/M+1700).",
+        main=GroupSpec(pl_w=275, gpc_mhz=120, cap_mhz=1920, mem_mhz=DEFAULT_P0_MEM_OFFSET),
+        worker=GroupSpec(pl_w=260, gpc_mhz=150, cap_mhz=DEFAULT_WORKER_CAP_MHZ, mem_mhz=DEFAULT_P0_MEM_OFFSET),
         requires_worker_idle=False,
         is_oc=True,
     ),
     "balanced": ProfileDef(
         name="balanced",
-        description="30-min soak certified daily winner: Main 310W (+120/1950/M+2200), Worker 280W (+150/1950/M+2200).",
-        main=GroupSpec(pl_w=310, gpc_mhz=120, cap_mhz=1950, mem_mhz=2200),
-        worker=GroupSpec(pl_w=280, gpc_mhz=150, cap_mhz=1950, mem_mhz=2200),
+        description="30-min P0 soak certified daily winner: Main 310W (+120/1950/M+1700), Worker 280W (+150/1830/M+1700).",
+        main=GroupSpec(pl_w=310, gpc_mhz=120, cap_mhz=1950, mem_mhz=DEFAULT_P0_MEM_OFFSET),
+        worker=GroupSpec(pl_w=280, gpc_mhz=150, cap_mhz=DEFAULT_WORKER_CAP_MHZ, mem_mhz=DEFAULT_P0_MEM_OFFSET),
         requires_worker_idle=False,
         is_oc=True,
     ),
     "max": ProfileDef(
         name="max",
-        description="Max simultaneous multi-GPU budget: Main 330W (+120/1980/M+2200), Worker 280W (+150/1950/M+2200).",
-        main=GroupSpec(pl_w=330, gpc_mhz=120, cap_mhz=1980, mem_mhz=2200),
-        worker=GroupSpec(pl_w=280, gpc_mhz=150, cap_mhz=1950, mem_mhz=2200),
+        description="Max simultaneous multi-GPU budget (P0-safe): Main 330W (+120/1980/M+1700), Worker 280W (+150/1830/M+1700).",
+        main=GroupSpec(pl_w=330, gpc_mhz=120, cap_mhz=1980, mem_mhz=DEFAULT_P0_MEM_OFFSET),
+        worker=GroupSpec(pl_w=280, gpc_mhz=150, cap_mhz=DEFAULT_WORKER_CAP_MHZ, mem_mhz=DEFAULT_P0_MEM_OFFSET),
         requires_worker_idle=False,
         is_oc=True,
     ),
     "sprint-main": ProfileDef(
         name="sprint-main",
-        description="Single-group Main sprint (350W, +120/1980/M+2200); requires Worker GPUs idle.",
-        main=GroupSpec(pl_w=350, gpc_mhz=120, cap_mhz=1980, mem_mhz=2200),
+        description="Single-group Main sprint (P0-safe 350W, +120/1980/M+1700); requires Worker GPUs idle.",
+        main=GroupSpec(pl_w=350, gpc_mhz=120, cap_mhz=1980, mem_mhz=DEFAULT_P0_MEM_OFFSET),
         worker=None,
         requires_worker_idle=True,
         is_oc=True,
@@ -117,31 +125,54 @@ def parse_gpu_list(spec: str) -> tuple[int, ...]:
     return tuple(int(x.strip()) for x in spec.split(",") if x.strip())
 
 
+def _safe_float(raw: str) -> float | None:
+    s = raw.strip()
+    if not s or s.startswith("["):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _safe_int(raw: str) -> int | None:
+    val = _safe_float(raw)
+    if val is None:
+        return None
+    return int(round(val))
+
+
 class NVMLClient:
     def __init__(self, gpu_ids: tuple[int, ...]):
         self.lib = ctypes.CDLL("libnvidia-ml.so.1")
         rc = self.lib.nvmlInit_v2()
         if rc != 0:
             raise RuntimeError(f"nvmlInit_v2 failed with rc={rc}")
-        self.handles: dict[int, ctypes.c_void_p] = {}
+        self.handles: dict[int, ctypes.c_void_p | None] = {}
         for g in gpu_ids:
             h = ctypes.c_void_p()
             rc = self.lib.nvmlDeviceGetHandleByIndex_v2(g, ctypes.byref(h))
-            if rc != 0:
-                raise RuntimeError(f"nvmlDeviceGetHandleByIndex_v2({g}) failed with rc={rc}")
-            self.handles[g] = h
+            self.handles[g] = h if rc == 0 else None
 
-    def read_offsets(self, gpu_idx: int) -> tuple[int, int, int]:
-        h = self.handles[gpu_idx]
+    def read_offsets(self, gpu_idx: int) -> tuple[int | None, int | None, int | None]:
+        h = self.handles.get(gpu_idx)
+        if not h:
+            return None, None, None
         gpc, mem = ctypes.c_int(), ctypes.c_int()
         pl = ctypes.c_uint32()
-        self.lib.nvmlDeviceGetGpcClkVfOffset(h, ctypes.byref(gpc))
-        self.lib.nvmlDeviceGetMemClkVfOffset(h, ctypes.byref(mem))
-        self.lib.nvmlDeviceGetPowerManagementLimit(h, ctypes.byref(pl))
-        return gpc.value, mem.value, int(round(pl.value / 1000.0))
+        rc_g = self.lib.nvmlDeviceGetGpcClkVfOffset(h, ctypes.byref(gpc))
+        rc_m = self.lib.nvmlDeviceGetMemClkVfOffset(h, ctypes.byref(mem))
+        rc_p = self.lib.nvmlDeviceGetPowerManagementLimit(h, ctypes.byref(pl))
+        return (
+            gpc.value if rc_g == 0 else None,
+            mem.value if rc_m == 0 else None,
+            int(round(pl.value / 1000.0)) if rc_p == 0 else None,
+        )
 
     def set_offsets(self, gpu_idx: int, gpc_mhz: int, mem_mhz: int) -> None:
-        h = self.handles[gpu_idx]
+        h = self.handles.get(gpu_idx)
+        if not h:
+            raise RuntimeError(f"GPU {gpu_idx}: unavailable NVML handle (may require reset)")
         rc1 = self.lib.nvmlDeviceSetGpcClkVfOffset(h, ctypes.c_int(gpc_mhz))
         if rc1 != 0:
             raise RuntimeError(f"GPU {gpu_idx}: nvmlDeviceSetGpcClkVfOffset({gpc_mhz}) failed rc={rc1}")
@@ -177,9 +208,11 @@ def read_compute_apps_by_uuid() -> dict[str, list[dict]]:
             "--query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory",
             "--format=csv,noheader,nounits",
         ],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=False,
     )
     apps: dict[str, list[dict]] = {}
+    if r.returncode != 0:
+        return apps
     for ln in r.stdout.strip().splitlines():
         if not ln.strip():
             continue
@@ -209,10 +242,10 @@ def collect_status(
         [
             "nvidia-smi", "-i", idx_csv,
             "--query-gpu=index,uuid,pci.bus_id,temperature.gpu,power.draw,power.limit,"
-            "clocks.gr,clocks.mem,utilization.gpu,fan.speed,clocks_event_reasons.sw_power_cap",
+            "clocks.gr,clocks.mem,utilization.gpu,fan.speed,clocks_event_reasons.sw_power_cap,pstate",
             "--format=csv,noheader,nounits",
         ],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=False,
     )
     rows_raw = []
     bdf_to_idx: dict[str, int] = {}
@@ -220,42 +253,50 @@ def collect_status(
         p = [x.strip() for x in ln.split(",")]
         if len(p) < 11:
             continue
-        idx = int(p[0])
-        bdf = normalize_bdf(p[2])
-        bdf_to_idx[bdf] = idx
-        rows_raw.append((idx, bdf, p))
+        idx = _safe_int(p[0])
+        if idx is None:
+            continue
+        needs_reset = "requires reset" in ln.lower()
+        bdf = normalize_bdf(p[2]) if not p[2].startswith("[") else ""
+        if bdf and not needs_reset:
+            bdf_to_idx[bdf] = idx
+        rows_raw.append((idx, bdf, p, needs_reset))
 
     junc = read_bar0_junc_by_bdf(gddr6x_bin, bdf_to_idx)
     apps_by_uuid = read_compute_apps_by_uuid()
     gpus = []
-    for idx, bdf, p in rows_raw:
+    for idx, bdf, p, needs_reset in rows_raw:
         uuid_s = p[1]
-        gpc_off, mem_off, pl_nvml = nvml.read_offsets(idx)
-        fan_val = int(float(p[9])) if p[9].replace(".", "", 1).isdigit() else None
+        gpc_off, mem_off, pl_nvml = (None, None, None) if needs_reset else nvml.read_offsets(idx)
+        power_val = _safe_float(p[4])
+        pstate_val = p[11] if len(p) >= 12 and not p[11].startswith("[") else None
         gpus.append({
             "index": idx,
             "role": "main" if idx in main_gpus else "worker",
-            "pci_bus_id": bdf,
-            "core_c": int(float(p[3])),
+            "pci_bus_id": bdf or "n/a",
+            "needs_reset": needs_reset,
+            "pstate": pstate_val,
+            "core_c": _safe_int(p[3]),
             "junc_c": junc.get(idx),
-            "power_w": round(float(p[4]), 1),
-            "power_limit_w": int(round(float(p[5]))),
+            "power_w": round(power_val, 1) if power_val is not None else None,
+            "power_limit_w": _safe_int(p[5]),
             "pl_nvml_w": pl_nvml,
-            "gr_mhz": int(float(p[6])),
-            "mem_mhz": int(float(p[7])),
+            "gr_mhz": _safe_int(p[6]),
+            "mem_mhz": _safe_int(p[7]),
             "gpc_offset_mhz": gpc_off,
             "mem_offset_mhz": mem_off,
-            "util_pct": int(float(p[8])),
-            "fan_pct": fan_val,
+            "util_pct": _safe_int(p[8]),
+            "fan_pct": _safe_int(p[9]),
             "pwr_cap_active": p[10] == "Active",
             "compute_apps": apps_by_uuid.get(uuid_s, []),
         })
     gpus.sort(key=lambda x: x["index"])
-    main_w = round(sum(x["power_w"] for x in gpus if x["role"] == "main"), 1)
-    work_w = round(sum(x["power_w"] for x in gpus if x["role"] == "worker"), 1)
+    main_w = round(sum(x["power_w"] for x in gpus if x["role"] == "main" and x["power_w"] is not None), 1)
+    work_w = round(sum(x["power_w"] for x in gpus if x["role"] == "worker" and x["power_w"] is not None), 1)
     return {
         "is_root": os.geteuid() == 0,
         "bar0_available": bool(junc),
+        "any_needs_reset": any(x["needs_reset"] for x in gpus),
         "main_total_w": main_w,
         "worker_total_w": work_w,
         "all_gpus_w": round(main_w + work_w, 1),
@@ -294,22 +335,52 @@ def apply_group(nvml: NVMLClient, gpu_ids: tuple[int, ...], spec: GroupSpec, dry
 def print_status(st: dict) -> None:
     print(f"RTX 3090 (SM86) Status | BAR0 GDDR6X: {'ACTIVE' if st['bar0_available'] else 'unavailable (need root + --gddr6x-bin)'}")
     print(f"Power Draw: Main={st['main_total_w']:.1f} W | Worker={st['worker_total_w']:.1f} W | Total={st['all_gpus_w']:.1f} W")
-    print("GPU | Role   | Core | BAR0 Junc | Power / Cap   | GR / MEM MHz   | Offsets (GPC/MEM) | Util | Apps")
+    print("GPU | Role   | PSt | Core | BAR0 Junc | Power / Cap   | GR / MEM MHz   | Offsets (GPC/MEM) | Util | Apps")
     for g in st["gpus"]:
+        if g["needs_reset"]:
+            print(f"G{g['index']:<2d} | {g['role']:6s} | ERR |  n/a |       n/a | [GPU requires reset]")
+            continue
+        p_str = g["pstate"] or "n/a"
+        c_str = f"{g['core_c']:3d}C" if g["core_c"] is not None else " n/a"
         j_str = f"{g['junc_c']:5.1f} C" if g["junc_c"] is not None else "    n/a"
+        pw_str = f"{g['power_w']:5.1f}" if g["power_w"] is not None else "  n/a"
+        pl_str = f"{g['power_limit_w']:3d}" if g["power_limit_w"] is not None else "n/a"
+        gr_str = f"{g['gr_mhz']:4d}" if g["gr_mhz"] is not None else " n/a"
+        mm_str = f"{g['mem_mhz']:5d}" if g["mem_mhz"] is not None else "  n/a"
+        go_str = f"{g['gpc_offset_mhz']:+4d}" if g["gpc_offset_mhz"] is not None else " n/a"
+        mo_str = f"{g['mem_offset_mhz']:+5d}" if g["mem_offset_mhz"] is not None else "  n/a"
+        u_str = f"{g['util_pct']:3d}%" if g["util_pct"] is not None else " n/a"
         print(
-            f"G{g['index']:<2d} | {g['role']:6s} | {g['core_c']:3d}C | {j_str:9s} | "
-            f"{g['power_w']:5.1f}/{g['power_limit_w']:3d} W | {g['gr_mhz']:4d}/{g['mem_mhz']:5d} MHz | "
-            f"{g['gpc_offset_mhz']:+4d} / {g['mem_offset_mhz']:+5d} MHz  | {g['util_pct']:3d}% | {len(g['compute_apps'])}"
+            f"G{g['index']:<2d} | {g['role']:6s} | {p_str:3s} | {c_str:4s} | {j_str:9s} | "
+            f"{pw_str}/{pl_str} W | {gr_str}/{mm_str} MHz | "
+            f"{go_str} / {mo_str} MHz  | {u_str:4s} | {len(g['compute_apps'])}"
         )
 
 
+def resolve_specs(prof: ProfileDef, args: argparse.Namespace) -> tuple[GroupSpec, GroupSpec | None]:
+    has_override = any(v is not None for v in (args.mem, args.main_mem, args.worker_mem, args.worker_cap))
+    if not prof.is_oc and has_override:
+        raise ValueError("Custom --mem / --main-mem / --worker-mem / --worker-cap flags cannot be combined with 'stock'.")
+    main_mem = args.main_mem if args.main_mem is not None else (args.mem if args.mem is not None else prof.main.mem_mhz)
+    main_spec = replace(prof.main, mem_mhz=main_mem)
+    worker_spec = prof.worker
+    if worker_spec is not None:
+        worker_mem = args.worker_mem if args.worker_mem is not None else (args.mem if args.mem is not None else worker_spec.mem_mhz)
+        worker_cap = args.worker_cap if args.worker_cap is not None else worker_spec.cap_mhz
+        worker_spec = replace(worker_spec, mem_mhz=worker_mem, cap_mhz=worker_cap)
+    return main_spec, worker_spec
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Switchable RTX 3090 (SM86) V/F undervolt & GDDR6X profile CLI.")
+    ap = argparse.ArgumentParser(description="Switchable RTX 3090 (SM86) V/F undervolt & P0-safe GDDR6X profile CLI.")
     ap.add_argument("action", choices=["status", "list", "stock", "eco", "balanced", "max", "sprint-main"])
     ap.add_argument("--main-gpus", default=os.environ.get("SM86_MAIN_GPUS", "0,1,2,3"), help="Comma-separated Main GPU indices.")
     ap.add_argument("--worker-gpus", default=os.environ.get("SM86_WORKER_GPUS", ""), help="Optional comma-separated Worker GPU indices.")
     ap.add_argument("--gddr6x-bin", default=os.environ.get("GDDR6X_TEMP_BIN", "/usr/local/bin/gddr6x_temp"), help="Path to compiled gddr6x_temp binary.")
+    ap.add_argument("--mem", type=int, default=None, help="Override GDDR6X memory offset (MHz effective, 0..2200) for both Main and Worker (default 1700 for P0 = 10,601 MHz).")
+    ap.add_argument("--main-mem", type=int, default=None, help="Override GDDR6X memory offset for Main GPUs only (takes precedence over --mem).")
+    ap.add_argument("--worker-mem", type=int, default=None, help="Override GDDR6X memory offset for Worker GPUs only (takes precedence over --mem).")
+    ap.add_argument("--worker-cap", type=int, default=None, help="Override Worker upper SM clock cap in MHz (0 = unlocked, or 1500..1980; default 1830 for balanced/eco/max).")
     ap.add_argument("--dry-run", action="store_true", help="Validate guardrails and print actions without applying.")
     ap.add_argument("--json", action="store_true", help="Output JSON for status.")
     args = ap.parse_args()
@@ -342,14 +413,26 @@ def main() -> int:
             return 1
 
         prof = PROFILES[args.action]
-        validate_spec("main", prof.main, is_sprint=(prof.name == "sprint-main"))
-        if prof.worker and worker_gpus:
-            validate_spec("worker", prof.worker, is_sprint=False)
+        main_spec, worker_spec = resolve_specs(prof, args)
+        validate_spec("main", main_spec, is_sprint=(prof.name == "sprint-main"))
+        if worker_spec and worker_gpus:
+            validate_spec("worker", worker_spec, is_sprint=False)
+
+        if st["any_needs_reset"]:
+            bad = [g["index"] for g in st["gpus"] if g["needs_reset"]]
+            print(f"REFUSED {prof.name}: GPU(s) {bad} report [GPU requires reset]; reboot before applying clocks.", file=sys.stderr)
+            return 2
 
         if prof.requires_worker_idle and worker_gpus:
             for g in st["gpus"]:
                 if g["role"] == "worker":
-                    if g["compute_apps"] or g["util_pct"] > WORKER_IDLE_MAX_UTIL or g["power_w"] >= WORKER_IDLE_MAX_W:
+                    if (
+                        g["compute_apps"]
+                        or g["util_pct"] is None
+                        or g["power_w"] is None
+                        or g["util_pct"] > WORKER_IDLE_MAX_UTIL
+                        or g["power_w"] >= WORKER_IDLE_MAX_W
+                    ):
                         print(
                             f"REFUSED sprint-main: Worker GPU {g['index']} is not idle "
                             f"(apps={len(g['compute_apps'])}, util={g['util_pct']}%, power={g['power_w']} W).",
@@ -359,6 +442,9 @@ def main() -> int:
 
         if prof.is_oc:
             for g in st["gpus"]:
+                if g["core_c"] is None:
+                    print(f"REFUSED {prof.name}: GPU {g['index']} core temperature unreadable.", file=sys.stderr)
+                    return 2
                 if g["core_c"] >= CORE_PREAPPLY_MAX_C:
                     print(f"REFUSED {prof.name}: GPU {g['index']} core {g['core_c']} C >= {CORE_PREAPPLY_MAX_C} C pre-apply limit.", file=sys.stderr)
                     return 2
@@ -367,9 +453,9 @@ def main() -> int:
                     return 2
 
         print(f"{'[DRY-RUN] ' if args.dry_run else ''}Applying SM86 profile '{prof.name}': {prof.description}")
-        apply_group(nvml, main_gpus, prof.main, args.dry_run)
-        if prof.worker and worker_gpus:
-            apply_group(nvml, worker_gpus, prof.worker, args.dry_run)
+        apply_group(nvml, main_gpus, main_spec, args.dry_run)
+        if worker_spec and worker_gpus:
+            apply_group(nvml, worker_gpus, worker_spec, args.dry_run)
         if not args.dry_run:
             print("Done. Live telemetry:")
             print_status(collect_status(nvml, main_gpus, worker_gpus, args.gddr6x_bin))

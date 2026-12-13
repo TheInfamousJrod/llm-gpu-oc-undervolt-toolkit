@@ -12,9 +12,10 @@ After=nvidia-persistenced.service multi-user.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Example 1: Multi-GPU RTX 3090 (SM86) balanced daily profile
-ExecStart=/usr/bin/python3 /opt/llm-gpu-oc-undervolt-toolkit/tools/gpu_profile_sm86.py --main-gpus 0,1,2,3 --worker-gpus 4,5 --gddr6x-bin /usr/local/bin/gddr6x_temp balanced
-# Example 2: Single RTX 5090 (SM120) daily efficiency sweet spot (450 W, +350 MHz @ 3000 MHz cap)
+# Example 1: Multi-GPU RTX 3090 (SM86) 30-min P0 soak certified daily profile (P0 10,601 MHz + Worker 1,830 MHz clamp)
+ExecStart=/usr/bin/python3 /opt/llm-gpu-oc-undervolt-toolkit/tools/gpu_profile_sm86.py --main-gpus 0,1,2,3 --worker-gpus 4,5 --gddr6x-bin /usr/local/bin/gddr6x_temp balanced --mem 1700 --worker-cap 1830
+# Example 2: Single RTX 5090 (SM120) water-cooled daily peak (575 W, +300 unlocked, +5500 GDDR7) or 450 W eff option
+# ExecStart=/usr/bin/python3 /opt/llm-gpu-oc-undervolt-toolkit/tools/gpu_profile_sm120.py --gpu 0 max --mem 5500
 # ExecStart=/usr/bin/python3 /opt/llm-gpu-oc-undervolt-toolkit/tools/gpu_profile_sm120.py --gpu 0 eff
 
 [Install]
